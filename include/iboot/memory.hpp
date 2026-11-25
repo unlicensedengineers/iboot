@@ -63,7 +63,12 @@ struct BootInfo {
     UINT64      initrdBase;
     UINT64      initrdSize;
     UINT64      imageBase;
+
+    UINT64      configMagic;
+    char        config[1024];
 };
+
+constexpr UINT64 kBootConfigMagic = 0x31474643544F4F42ULL;   // "BOOTCFG1"
 
 class MemoryManager {
 public:

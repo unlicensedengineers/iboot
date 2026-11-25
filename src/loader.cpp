@@ -74,6 +74,62 @@ void Prefer16By9Framebuffer(EFI_SYSTEM_TABLE* st, EFI_GRAPHICS_OUTPUT_PROTOCOL* 
 }
 }
 
+namespace {
+void AppendConfig(char* config, UINTN cap, const char* text, UINTN length) {
+    UINTN at = 0;
+    while (at < cap && config[at] != 0) {
+        ++at;
+    }
+    if (at != 0 && at + 1 < cap) {
+        config[at++] = ' ';
+    }
+    bool comment = false;
+    for (UINTN i = 0; i < length && at + 1 < cap; ++i) {
+        char c = text[i];
+        if (c == '\n' || c == '\r') {
+            comment = false;
+            c = ' ';
+        } else if (c == '#') {
+            comment = true;
+        }
+        if (comment || c == 0) {
+            continue;
+        }
+        if (c == '\t') {
+            c = ' ';
+        }
+        config[at++] = c;
+    }
+    config[at] = 0;
+}
+
+bool LoadOptionsText(EFI_LOADED_IMAGE_PROTOCOL* image, char* out, UINTN cap) {
+    out[0] = 0;
+    if (!image || !image->LoadOptions || image->LoadOptionsSize < 4) {
+        return false;
+    }
+    const CHAR16* wide = (const CHAR16*)image->LoadOptions;
+    const UINTN count = image->LoadOptionsSize / sizeof(CHAR16);
+    UINTN n = 0;
+    bool hasEquals = false;
+    for (UINTN i = 0; i < count; ++i) {
+        const CHAR16 c = wide[i];
+        if (c == 0) {
+            break;
+        }
+        if ((c < 0x20 && c != '\t') || c > 0x7E) {
+            return false;   // not text
+        }
+        hasEquals = hasEquals || c == '=';
+        if (n + 1 < cap) {
+            out[n++] = (char)c;
+        }
+    }
+    out[n] = 0;
+    return hasEquals;
+}
+}  // namespace
+
 void KernelLoader::Print(EFI_SYSTEM_TABLE* st, const wchar_t* msg) {
     if (st && st->ConOut)
         st->ConOut->OutputString(st->ConOut, (CHAR16*)msg);
@@ -401,6 +457,31 @@ EFI_STATUS KernelLoader::LoadAndBoot(EFI_HANDLE ImageHandle,
     bootInfo->rsdp                   = 0;
     bootInfo->initrdBase             = initrdBase;
     bootInfo->initrdSize             = initrdSize;
+
+    bootInfo->configMagic = kBootConfigMagic;
+    bootInfo->config[0] = 0;
+    {
+        EFI_FILE_PROTOCOL* cfgFile = nullptr;
+        UINT64 cfgSize = 0;
+        if (!EFI_ERROR(OpenBootFile(ImageHandle, st, L"EFI\\InstantOS\\iboot.cfg", &cfgFile, &cfgSize))) {
+            void* cfgBuf = nullptr;
+            if (cfgSize > 0 && cfgSize < 64 * 1024 && !EFI_ERROR(ReadFile(st, cfgFile, cfgSize, &cfgBuf))) {
+                AppendConfig(bootInfo->config, sizeof(bootInfo->config), (const char*)cfgBuf, (UINTN)cfgSize);
+                bs->FreePool(cfgBuf);
+                Print(st, L"[iBoot] iboot.cfg read.\r\n");
+            }
+            cfgFile->Close(cfgFile);
+        }
+        char options[sizeof(bootInfo->config)];
+        if (LoadOptionsText(loadedImage, options, sizeof(options))) {
+            UINTN length = 0;
+            while (options[length] != 0) {
+                ++length;
+            }
+            AppendConfig(bootInfo->config, sizeof(bootInfo->config), options, length);
+            Print(st, L"[iBoot] load options read.\r\n");
+        }
+    }
 
     for (UINTN i = 0; i < st->NumberOfTableEntries; i++) {
         EFI_GUID* guid = &st->ConfigurationTable[i].VendorGuid;
