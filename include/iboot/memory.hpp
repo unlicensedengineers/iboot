@@ -66,9 +66,23 @@ struct BootInfo {
 
     UINT64      configMagic;
     char        config[1024];
+
+    // The UEFI system table, for the runtime services (variables: the
+    // installer's boot entry). Valid when efiMagic is kBootEfiMagic.
+    UINT64      efiMagic;
+    UINT64      efiSystemTable;
+    // The boot screen (iboot/splash.hpp). Valid when splashMagic is
+    // kBootSplashMagic: splashState 0 none (text), 1 shown, 2 details (Esc
+    // was pressed: the kernel shows its log); splashPermille is the bar.
+    UINT64      splashMagic;
+    UINT32      splashState;
+    UINT32      splashPermille;
 };
 
+constexpr UINT64 kBootSplashMagic = 0x3130485341504C53ULL;   // "SLPASH01"
+
 constexpr UINT64 kBootConfigMagic = 0x31474643544F4F42ULL;   // "BOOTCFG1"
+constexpr UINT64 kBootEfiMagic = 0x3154524954524645ULL;      // "EFRTIRT1"
 
 class MemoryManager {
 public:

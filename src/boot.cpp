@@ -14,13 +14,12 @@ extern "C" EFI_STATUS EFIAPI iboot(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sys
         return status;
     }
 
-    SystemTable->ConOut->OutputString(SystemTable->ConOut, (CHAR16*)L"[iBoot] iBoot starting...\r\n");
+    KernelLoader::Print(SystemTable, L"[iBoot] iBoot starting...\r\n");
 
     status = KernelLoader::LoadAndBoot(ImageHandle, SystemTable);
 
-    SystemTable->ConOut->OutputString(SystemTable->ConOut,
-        (CHAR16*)L"[iBoot] KernelLoader::LoadAndBoot failed!\r\n");
-    
+    KernelLoader::Print(SystemTable, L"[iBoot] KernelLoader::LoadAndBoot failed!\r\n");
+
     CHAR16 errMsg[64];
     const wchar_t* hex = L"0123456789ABCDEF";
     errMsg[0] = L'['; errMsg[1] = L'i'; errMsg[2] = L'B'; errMsg[3] = L'o'; 
@@ -33,10 +32,8 @@ extern "C" EFI_STATUS EFIAPI iboot(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sys
         errMsg[22 + i] = hex[(status >> (60 - i * 4)) & 0xF];
     }
     errMsg[38] = L'\r'; errMsg[39] = L'\n'; errMsg[40] = 0;
-    SystemTable->ConOut->OutputString(SystemTable->ConOut, errMsg);
-
-    while (true)
-        SystemTable->BootServices->Stall(1000000);
+    KernelLoader::Print(SystemTable, (const wchar_t*)errMsg);
+    KernelLoader::ShowFailure(SystemTable, status);
 
     return status;
 }
