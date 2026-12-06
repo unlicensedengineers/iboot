@@ -15,9 +15,9 @@ namespace splash {
 inline constexpr int kBarWidth = 220;
 inline constexpr int kBarHeight = 4;
 
-// The bar's colours: white at 14% over black, and Aster's lavender.
-inline constexpr int kTrackR = 36, kTrackG = 36, kTrackB = 36;
-inline constexpr int kFillR = 0xbb, kFillG = 0xa9, kFillB = 0xff;
+// The bar's colours (Zandex dark: line/quiet and action/edge).
+inline constexpr int kTrackR = 0x1b, kTrackG = 0x21, kTrackB = 0x30;
+inline constexpr int kFillR = 0x3a, kFillG = 0x6c, kFillB = 0xf0;
 
 struct Layout {
     int markX, markY;

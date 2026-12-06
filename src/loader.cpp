@@ -452,7 +452,7 @@ void KernelLoader::ShowFailure(EFI_SYSTEM_TABLE* st, EFI_STATUS status) {
     if (!gSplash.on) {
         ShowDetails(st);   // (the messages, if any were held back)
         gSplash.quiet = false;
-        ConOut(st, L"\r\nInstantOS couldn't start. Press Enter to restart.\r\n");
+        ConOut(st, L"\r\nZandex couldn't start. Press Enter to restart.\r\n");
     } else if (!gSplash.details) {
         // 09c: the mark dimmed, what happened in a line, what to do.
         using namespace iboot::splash;
@@ -463,7 +463,7 @@ void KernelLoader::ShowFailure(EFI_SYSTEM_TABLE* st, EFI_STATUS status) {
         UINTN cols = 80, rows = 25;
         if (st->ConOut->Mode) st->ConOut->QueryMode(st->ConOut, st->ConOut->Mode->Mode, &cols, &rows);
         st->ConOut->EnableCursor(st->ConOut, FALSE);
-        const CHAR16* lines[3] = { (const CHAR16*)L"InstantOS couldn't start",
+        const CHAR16* lines[3] = { (const CHAR16*)L"Zandex couldn't start",
                                    gLastLine[0] ? (const CHAR16*)gLastLine : (const CHAR16*)L"A boot file is missing.",
                                    (const CHAR16*)L"Enter restarts  -  Esc shows the details  -  restarting in 30 s" };
         const UINTN row0 = rows * 52 / 100;
@@ -483,7 +483,7 @@ void KernelLoader::ShowFailure(EFI_SYSTEM_TABLE* st, EFI_STATUS status) {
             if (key.UnicodeChar == L'\r') st->RuntimeServices->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, nullptr);
             if (key.ScanCode == SCAN_ESC && gSplash.on && !gSplash.details) {
                 ShowDetails(st);
-                ConOut(st, L"\r\nInstantOS couldn't start. Press Enter to restart.\r\n");
+                ConOut(st, L"\r\nZandex couldn't start. Press Enter to restart.\r\n");
             }
         }
         if (tenths >= 300 && !gSplash.details) st->RuntimeServices->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, nullptr);
