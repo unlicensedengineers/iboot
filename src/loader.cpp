@@ -66,7 +66,22 @@ void ShowDetails(EFI_SYSTEM_TABLE* st) {
 void SplashProgress(int permille) {
     if (!gSplash.on || gSplash.details || permille <= gSplash.permille) return;
     gSplash.permille = permille;
-    iboot::splash::bar(gSplash.target, permille);
+    iboot::splash::spinner(gSplash.target, permille);
+}
+
+// ZandexBootLook: "light" or "dark", set by the settings service when someone
+// changes the mode (the same GUID there). Missing, or unreadable: dark.
+EFI_GUID gZandexVendorGuid = { 0x5a1d3e9c, 0x7b42, 0x4c8e, { 0x9f, 0x16, 0x2a, 0x0d, 0x6e, 0x8b, 0x3c, 0x71 } };
+
+bool BootLookIsLight(EFI_SYSTEM_TABLE* st) {
+    if (!st || !st->RuntimeServices) return false;
+    char value[16] = {};
+    UINTN size = sizeof(value) - 1;
+    UINT32 attributes = 0;
+    const EFI_STATUS status = st->RuntimeServices->GetVariable((CHAR16*)L"ZandexBootLook", &gZandexVendorGuid, &attributes,
+                                                               &size, value);
+    return !EFI_ERROR(status) && size >= 5 && value[0] == 'l' && value[1] == 'i' && value[2] == 'g' && value[3] == 'h' &&
+           value[4] == 't';
 }
 
 void PollEscape(EFI_SYSTEM_TABLE* st) {
@@ -455,11 +470,13 @@ void KernelLoader::ShowFailure(EFI_SYSTEM_TABLE* st, EFI_STATUS status) {
         ConOut(st, L"\r\nZandex couldn't start. Press Enter to restart.\r\n");
     } else if (!gSplash.details) {
         // 09c: the mark dimmed, what happened in a line, what to do.
+        // Always the dark look: the firmware's text under it is white on black.
         using namespace iboot::splash;
-        const Target& t = gSplash.target;
-        fill(t, 0, 0, t.width, t.height, 0, 0, 0);
+        Target t = gSplash.target;
+        t.light = false;
+        fill(t, 0, 0, t.width, t.height, kDark.background);
         const Layout l = layout(t.width, t.height);
-        picture(t, kMarkPixels, kMarkWidth, kMarkHeight, l.markX, l.markY - t.height / 10, 128);
+        picture(t, kMarkPixels, kMarkWidth, kMarkHeight, l.markX, l.markY - t.height / 10, mix(kDark.background, kDark.mark, 128));
         UINTN cols = 80, rows = 25;
         if (st->ConOut->Mode) st->ConOut->QueryMode(st->ConOut, st->ConOut->Mode->Mode, &cols, &rows);
         st->ConOut->EnableCursor(st->ConOut, FALSE);
@@ -691,6 +708,7 @@ EFI_STATUS KernelLoader::LoadAndBoot(EFI_HANDLE ImageHandle,
             gSplash.target.height = (int)fb.height;
             gSplash.target.pitch = (int)fb.pixelsPerScanLine;
             gSplash.target.rgb = fb.format == PixelFormat::RGBReserved;
+            gSplash.target.light = BootLookIsLight(st);
             if (st->ConOut) st->ConOut->EnableCursor(st->ConOut, FALSE);
             iboot::splash::draw(gSplash.target, 0);
             PollEscape(st);
@@ -921,7 +939,8 @@ EFI_STATUS KernelLoader::LoadAndBoot(EFI_HANDLE ImageHandle,
     bootInfo->efiMagic = kBootEfiMagic;
     bootInfo->efiSystemTable = (UINT64)st;
     bootInfo->splashMagic = kBootSplashMagic;
-    bootInfo->splashState = !gSplash.on ? 0 : gSplash.details ? 2 : 1;
+    // Bits 0-7: off (0), the picture (1), the text (2); bit 8: the light look.
+    bootInfo->splashState = (!gSplash.on ? 0 : gSplash.details ? 2 : 1) | (gSplash.target.light ? 0x100u : 0u);
     bootInfo->splashPermille = (UINT32)gSplash.permille;
     bootInfo->config[0] = 0;
     { UINTN n = 0; while (bootConfig[n]) { ++n; } AppendConfig(bootInfo->config, sizeof(bootInfo->config), bootConfig, n); }
