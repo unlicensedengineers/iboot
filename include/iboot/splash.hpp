@@ -154,5 +154,48 @@ inline void draw(const Target& t, int step) {
     spinner(t, step);
 }
 
+// A number 0-100 and "%" from the digit strip (cells of equal width),
+// centred on cx.
+inline void percent(const Target& t, int value, int cx, int y, const Rgb& ink) {
+    constexpr int cell = kDigitsWidth / 10;
+    int digits[3];
+    int n = 0;
+    if (value < 0) value = 0;
+    if (value >= 100) { digits[n++] = 1; digits[n++] = 0; digits[n++] = 0; }
+    else if (value >= 10) { digits[n++] = value / 10; digits[n++] = value % 10; }
+    else digits[n++] = value;
+    const int w = n * cell + kPercentWidth;
+    fill(t, cx - (3 * cell + kPercentWidth) / 2 - 2, y, 3 * cell + kPercentWidth + 4, kDigitsHeight, look(t).background);
+    static unsigned char glyph[cell * kDigitsHeight * 3];
+    for (int i = 0; i < n; ++i) {
+        for (int row = 0; row < kDigitsHeight; ++row) {
+            for (int col = 0; col < cell; ++col) {
+                glyph[(row * cell + col) * 3] = kDigitsPixels[(static_cast<long>(row) * kDigitsWidth + digits[i] * cell + col) * 3];
+            }
+        }
+        picture(t, glyph, cell, kDigitsHeight, cx - w / 2 + i * cell, y, ink);
+    }
+    picture(t, kPercentPixels, kPercentWidth, kPercentHeight, cx - w / 2 + n * cell, y, ink);
+}
+
+// Setup 12, "Installing update": the mark and spinner as at boot, the title
+// with its percentage where "Starting Zandex" is and "Don't turn off your PC"
+// under it. `whole`: everything, else only what moves.
+inline void updating(const Target& t, int step, int value, bool whole) {
+    const Look& k = look(t);
+    const Layout l = layout(t.width, t.height);
+    const int titleY = t.height * 790 / 900 - kUpdatingHeight / 2;
+    const int cell = kDigitsWidth / 10;
+    const int titleX = t.width / 2 - (kUpdatingWidth + 8 + 3 * cell + kPercentWidth) / 2;
+    if (whole) {
+        fill(t, 0, 0, t.width, t.height, k.background);
+        picture(t, kMarkPixels, kMarkWidth, kMarkHeight, l.markX, l.markY, k.mark);
+        picture(t, kUpdatingPixels, kUpdatingWidth, kUpdatingHeight, titleX, titleY, k.mark);
+        picture(t, kKeepOnPixels, kKeepOnWidth, kKeepOnHeight, t.width / 2 - kKeepOnWidth / 2, titleY + 30, k.text);
+    }
+    percent(t, value, titleX + kUpdatingWidth + 8 + (3 * cell + kPercentWidth) / 2, titleY, k.text);
+    spinner(t, step);
+}
+
 }  // namespace splash
 }  // namespace iboot

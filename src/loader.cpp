@@ -4,6 +4,7 @@
 #include <iboot/memory.hpp>
 #include <iboot/lz4.hpp>
 #include <iboot/splash.hpp>
+#include <iboot/troubleshoot.hpp>
 
 #include <UEFI/Uefi.h>
 #include <Protocol/LoadedImage.h>
@@ -82,6 +83,99 @@ bool BootLookIsLight(EFI_SYSTEM_TABLE* st) {
                                                                &size, value);
     return !EFI_ERROR(status) && size >= 5 && value[0] == 'l' && value[1] == 'i' && value[2] == 'g' && value[3] == 'h' &&
            value[4] == 't';
+}
+
+// ---- Troubleshoot (F9) ------------------------------------------------------
+//
+// ZandexBootTries counts the starts since an update was installed that did
+// not reach the desktop (update-manager sets it back to 0 once the system
+// has been up a while). It is counted only while \EFI\InstantOS\previous
+// exists (update-manager writes it with an update's boot files): then a
+// previous version is kept and Go back can bring it back. After two such
+// starts the menu opens by itself with Go back chosen and 30 s to go.
+
+UINT8 BootTries(EFI_SYSTEM_TABLE* st) {
+    UINT8 value = 0;
+    UINTN size = 1;
+    UINT32 attributes = 0;
+    if (EFI_ERROR(st->RuntimeServices->GetVariable((CHAR16*)L"ZandexBootTries", &gZandexVendorGuid, &attributes, &size,
+                                                   &value)))
+        return 0;
+    return value;
+}
+
+void SetBootTries(EFI_SYSTEM_TABLE* st, UINT8 value) {
+    st->RuntimeServices->SetVariable((CHAR16*)L"ZandexBootTries", &gZandexVendorGuid,
+                                     EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                                         EFI_VARIABLE_RUNTIME_ACCESS,
+                                     1, &value);
+}
+
+EFI_GUID gGlobalVariableGuid = { 0x8be4df61, 0x93ca, 0x11d2, { 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c } };
+
+// Whether the firmware can be asked to open its own settings at the next start.
+bool FirmwareUiSupported(EFI_SYSTEM_TABLE* st) {
+    UINT64 value = 0;
+    UINTN size = sizeof(value);
+    UINT32 attributes = 0;
+    if (EFI_ERROR(st->RuntimeServices->GetVariable((CHAR16*)L"OsIndicationsSupported", &gGlobalVariableGuid,
+                                                   &attributes, &size, &value)))
+        return false;
+    return (value & EFI_OS_INDICATIONS_BOOT_TO_FW_UI) != 0;
+}
+
+void RestartToFirmware(EFI_SYSTEM_TABLE* st) {
+    UINT64 value = 0;
+    UINTN size = sizeof(value);
+    UINT32 attributes = 0;
+    if (EFI_ERROR(st->RuntimeServices->GetVariable((CHAR16*)L"OsIndications", &gGlobalVariableGuid, &attributes, &size,
+                                                   &value)))
+        value = 0;
+    value |= EFI_OS_INDICATIONS_BOOT_TO_FW_UI;
+    st->RuntimeServices->SetVariable((CHAR16*)L"OsIndications", &gGlobalVariableGuid,
+                                     EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                                         EFI_VARIABLE_RUNTIME_ACCESS,
+                                     sizeof(value), &value);
+    st->RuntimeServices->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, nullptr);
+}
+
+// The menu; returns the item chosen (Continue for Esc).
+int RunTroubleshoot(EFI_SYSTEM_TABLE* st, iboot::troubleshoot::State s) {
+    using namespace iboot::troubleshoot;
+    if (!gSplash.on) {
+        // no picture to draw on (splash=off, no GOP): continue as asked
+        return Continue;
+    }
+    iboot::troubleshoot::draw(gSplash.target, s);
+    int tenths = 0;
+    for (;;) {
+        EFI_INPUT_KEY key;
+        bool changed = false;
+        while (st->ConIn && !EFI_ERROR(st->ConIn->ReadKeyStroke(st->ConIn, &key))) {
+            if (s.countdown >= 0) {
+                s.countdown = -1;   // someone is here: no more counting
+                changed = true;
+            }
+            if (key.ScanCode == SCAN_ESC) return Continue;
+            if (key.UnicodeChar == L'\r') return s.selected;
+            const int step = key.ScanCode == SCAN_UP ? -1 : key.ScanCode == SCAN_DOWN ? 1 : 0;
+            if (step) {
+                int next = s.selected;
+                for (int n = 0; n < kItemCount; ++n) {
+                    next = (next + step + kItemCount) % kItemCount;
+                    if (enabled(s, next)) break;
+                }
+                s.selected = next;
+                changed = true;
+            }
+        }
+        if (s.countdown >= 0 && ++tenths % 10 == 0) {
+            if (--s.countdown < 0) return GoBack;
+            changed = true;
+        }
+        if (changed) iboot::troubleshoot::draw(gSplash.target, s);
+        st->BootServices->Stall(100000);
+    }
 }
 
 void PollEscape(EFI_SYSTEM_TABLE* st) {
@@ -714,6 +808,91 @@ EFI_STATUS KernelLoader::LoadAndBoot(EFI_HANDLE ImageHandle,
             PollEscape(st);
         } else {
             ShowDetails(st);   // the text, as before
+        }
+    }
+
+    // Troubleshoot: F9 now (keys typed while the firmware started are
+    // waiting), or by itself after two failed starts of a new version.
+    {
+        static wchar_t marker[280], oldKernel[280], oldInitrd[280];
+        UINTN slash = 0, n = 0;
+        for (; kernelPath[n]; ++n) {
+            if (kernelPath[n] == L'\\') slash = n + 1;
+        }
+        for (UINTN i = 0; i < slash; ++i) marker[i] = kernelPath[i];
+        const wchar_t* name = L"previous";
+        UINTN m = slash;
+        for (UINTN i = 0; name[i]; ++i) marker[m++] = name[i];
+        marker[m] = 0;
+        for (UINTN i = 0; i <= n; ++i) oldKernel[i] = kernelPath[i];
+        UINTN in = 0;
+        while (initrdPath[in]) { oldInitrd[in] = initrdPath[in]; ++in; }
+        const wchar_t* dotOld = L".old";
+        for (UINTN i = 0; i < 5; ++i) { oldKernel[n + i] = dotOld[i]; oldInitrd[in + i] = dotOld[i]; }
+
+        EFI_FILE_PROTOCOL* f = nullptr;
+        UINT64 size = 0;
+        const bool previous = !EFI_ERROR(OpenBootFile(ImageHandle, st, marker, &f, &size));
+        if (f) f->Close(f);
+        const UINT8 tries = previous ? BootTries(st) : 0;
+        if (previous) SetBootTries(st, tries < 250 ? tries + 1 : tries);
+
+        bool f9 = false;
+        for (int i = 0; i < 4 && !f9; ++i) {
+            EFI_INPUT_KEY key;
+            while (st->ConIn && !EFI_ERROR(st->ConIn->ReadKeyStroke(st->ConIn, &key))) {
+                if (key.ScanCode == SCAN_F9) f9 = true;
+                if (key.ScanCode == SCAN_ESC) ShowDetails(st);
+            }
+            if (!f9) bs->Stall(100000);
+        }
+        if (f9 || tries >= 2) {
+            iboot::troubleshoot::State s;
+            s.previous = previous;
+            s.firmware = FirmwareUiSupported(st);
+            if (!f9 && previous) {
+                s.selected = iboot::troubleshoot::GoBack;
+                s.countdown = 30;
+            }
+            Print(st, f9 ? L"[iBoot] Troubleshoot (F9)\r\n" : L"[iBoot] Troubleshoot: the new version did not start twice\r\n");
+            switch (RunTroubleshoot(st, s)) {
+            case iboot::troubleshoot::GoBack: {
+                EFI_FILE_PROTOCOL* o = nullptr;
+                UINT64 osize = 0;
+                if (!EFI_ERROR(OpenBootFile(ImageHandle, st, oldKernel, &o, &osize))) {
+                    o->Close(o);
+                    for (UINTN i = 0; i < 259 && (kernelPath[i] = oldKernel[i]) != 0; ++i) {}
+                    kernelPath[259] = 0;
+                }
+                o = nullptr;
+                if (!EFI_ERROR(OpenBootFile(ImageHandle, st, oldInitrd, &o, &osize))) {
+                    o->Close(o);
+                    for (UINTN i = 0; i < 259 && (initrdPath[i] = oldInitrd[i]) != 0; ++i) {}
+                    initrdPath[259] = 0;
+                }
+                const char* option = " zandex.update=rollback";
+                AppendConfig(bootConfig, sizeof(bootConfig), option, 23);
+                SetBootTries(st, 0);
+                Print(st, L"[iBoot] Going back to the previous version\r\n");
+                break;
+            }
+            case iboot::troubleshoot::Safe:
+                AppendConfig(bootConfig, sizeof(bootConfig), " zandex.safe=1", 14);
+                Print(st, L"[iBoot] Safe settings\r\n");
+                break;
+            case iboot::troubleshoot::Log:
+                ShowDetails(st);
+                break;
+            case iboot::troubleshoot::Firmware:
+                RestartToFirmware(st);
+                break;
+            case iboot::troubleshoot::Restart:
+                st->RuntimeServices->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, nullptr);
+                break;
+            default:
+                break;
+            }
+            if (gSplash.on && !gSplash.details) iboot::splash::draw(gSplash.target, gSplash.permille);
         }
     }
 
