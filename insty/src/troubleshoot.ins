@@ -1,0 +1,106 @@
+// Troubleshoot (include/iboot/troubleshoot.hpp): the menu iboot shows on F9,
+// or by itself when a new version failed to start twice. Drawn over the boot
+// screen with its look.
+
+module troubleshoot
+
+import art
+import splash
+
+export const i64 CONTINUE = 0
+export const i64 CGoBack = 1
+export const i64 SAFE = 2
+export const i64 LOG = 3
+export const i64 FIRMWARE = 4
+export const i64 RESTART = 5
+export const i64 CItemCount = 6
+
+const i64 CRowHeight = 44
+const i64 WIDTH = 460
+
+export struct State {
+    i64 selected
+    bool previous     // a previous version is kept (Go back works)
+    bool firmware     // the firmware can be asked to open its settings
+    i64 countdown     // seconds until Go back by itself, or -1
+}
+
+export fun enabled(State* s, i64 item) -> bool {
+    return (item != CGoBack || s.previous) && (item != FIRMWARE || s.firmware)
+}
+
+fun itemArt(i64 i) -> Art {
+    if i == CONTINUE { return artTsContinue() }
+    if i == CGoBack { return artTsGoBack() }
+    if i == SAFE { return artTsSafe() }
+    if i == LOG { return artTsLog() }
+    if i == FIRMWARE { return artTsFirmware() }
+    return artTsRestart()
+}
+
+// A whole number in the digit strip's cells from x; its width.
+fun number(Target* t, i64 value, i64 x, i64 y, Rgb ink) -> i64 {
+    Art d = artDigits()
+    i64 cell = d.w / 10
+    i64[10] digits
+    i64 n = 0
+    loop {
+        digits[n] = value % 10
+        n++
+        value = value / 10
+        if value == 0 || n >= 10 { break }
+    }
+    unsafe {
+        for i in 0..n {
+            i64 digit = digits[n - 1 - i]
+            pictureOn(t, d.px + digit * cell, d.w, cell, d.h, x + i * cell, y, look(t).background, ink)
+        }
+    }
+    return n * cell
+}
+
+export fun draw(Target* t, State* s) -> void {
+    Look k = look(t)
+    fill(t, 0, 0, t.width, t.height, k.background)
+    i64 x = t.width / 2 - WIDTH / 2
+    i64 rows = CItemCount * CRowHeight
+    i64 y = t.height / 2 - (rows + 90) / 2
+    if y < 16 { y = 16 }
+    picture(t, artTsTitle(), x, y, k.mark)
+    picture(t, artTsSub(), x, y + 36, k.text)
+    y = y + 80
+    for i in 0..CItemCount {
+        i64 ry = y + i * CRowHeight
+        Art a = itemArt(i)
+        Rgb ink = k.mark
+        if !enabled(s, i) { ink = mix(k.background, k.text, 120) }
+        i64 ty = ry + (CRowHeight - 4 - a.h) / 2
+        if i == s.selected {
+            fill(t, x, ry, WIDTH, CRowHeight - 4, k.track)
+            fill(t, x, ry, 3, CRowHeight - 4, k.spin)
+            // on the highlight: mixed from its colour
+            pictureOn(t, a.px, a.w, a.w, a.h, x + 20, ty, k.track, ink)
+        } else {
+            picture(t, a, x + 20, ty, ink)
+        }
+        if i == CGoBack && !s.previous {
+            Art np = artTsNoPrev()
+            picture(t, np, x + WIDTH - np.w - 16, ry + (CRowHeight - 4 - np.h) / 2, k.text)
+        }
+    }
+    y = y + rows + 16
+    if s.countdown >= 0 {
+        Art failed = artTsFailed()
+        Art seconds = artTsSeconds()
+        i64 cell = artDigits().w / 10
+        i64 digits = 1
+        if s.countdown >= 10 { digits = 2 }
+        i64 w = failed.w + 6 + digits * cell + seconds.w
+        i64 cx = t.width / 2 - w / 2
+        picture(t, failed, cx, y, k.text)
+        i64 nw = number(t, s.countdown, cx + failed.w + 6, y - 1, k.mark)
+        picture(t, seconds, cx + failed.w + 6 + nw, y, k.text)
+    }
+    Art keys = artTsKeys()
+    picture(t, keys, t.width / 2 - keys.w / 2, t.height * 850 / 900, k.text)
+}

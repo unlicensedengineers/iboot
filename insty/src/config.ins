@@ -1,0 +1,231 @@
+// The boot configuration: iboot.cfg's lines, then the load options, joined
+// into one line of words (`video=max splash=off root=...`); the last
+// `key=value` of a key wins. Buffers are NUL-terminated bytes the caller owns.
+
+module config
+
+// The length of a NUL-terminated byte string.
+export fun length(u8* s) -> u64 {
+    u64 n = 0
+    unsafe {
+        while s[n] != 0 { n++ }
+    }
+    return n
+}
+
+export fun length16(u16* s) -> u64 {
+    u64 n = 0
+    unsafe {
+        while s[n] != 0 { n++ }
+    }
+    return n
+}
+
+// `text` appended to `out` (cap bytes with the NUL), cut to fit.
+export fun appendText(u8* out, u64 cap, text t) -> void {
+    unsafe { appendBytes(out, cap, cast<u8*>(t)) }
+}
+
+export fun appendBytes(u8* out, u64 cap, u8* t) -> void {
+    unsafe {
+        u64 at = 0
+        while at < cap && out[at] != 0 { at++ }
+        u64 i = 0
+        while t[i] != 0 && at + 1 < cap {
+            out[at] = t[i]
+            at++
+            i++
+        }
+        if at < cap { out[at] = 0 }
+    }
+}
+
+export fun appendNumber(u8* out, u64 cap, u64 value) -> void {
+    u8[24] digits
+    u8[24] t
+    i64 n = 0
+    loop {
+        digits[n] = cast<u8>(48 + value % 10)
+        n++
+        value = value / 10
+        if value == 0 || n >= 20 { break }
+    }
+    for k in 0..n {
+        t[k] = digits[n - 1 - k]
+    }
+    t[n] = 0
+    appendBytes(out, cap, t.ptr)
+}
+
+// `length` bytes of configuration text added to `config` as words: newlines
+// and tabs become spaces, `#` comments to the end of a line are dropped.
+export fun appendConfig(u8* config, u64 cap, u8* t, u64 len) -> void {
+    unsafe {
+        u64 at = 0
+        while at < cap && config[at] != 0 { at++ }
+        if at != 0 && at + 1 < cap {
+            config[at] = 32
+            at++
+        }
+        bool comment = false
+        u64 i = 0
+        while i < len && at + 1 < cap {
+            u8 c = t[i]
+            i++
+            if c == 10 || c == 13 {
+                comment = false
+                c = 32
+            } else if c == '#' {
+                comment = true
+            }
+            if comment || c == 0 { skip }
+            if c == 9 { c = 32 }
+            config[at] = c
+            at++
+        }
+        config[at] = 0
+    }
+}
+
+// Whether the word at config[word..end) is `key=...`; the value's start.
+fun wordIs(u8* config, u64 word, u64 end, text key, u64* value) -> bool {
+    unsafe {
+        u8* k = cast<u8*>(key)
+        u64 klen = length(k)
+        if end - word <= klen || config[word + klen] != '=' { return false }
+        for j in cast<u64>(0)..klen {
+            if config[word + j] != k[j] { return false }
+        }
+        ~value = word + klen + 1
+    }
+    return true
+}
+
+// The value of `key` into `out` (cap bytes with the NUL); false without one.
+export fun value(u8* config, text key, u8* out, u64 cap) -> bool {
+    bool found = false
+    unsafe {
+        u64 i = 0
+        while config[i] != 0 {
+            while config[i] == 32 { i++ }
+            u64 word = i
+            while config[i] != 0 && config[i] != 32 { i++ }
+            u64 from = 0
+            if !wordIs(config, word, i, key, &from) { skip }
+            u64 n = 0
+            u64 v = from
+            while v < i && n + 1 < cap {
+                out[n] = config[v]
+                n++
+                v++
+            }
+            out[n] = 0
+            found = true
+        }
+    }
+    return found
+}
+
+// A path from the configuration (`kernel=\EFI\InstantOS\kernel.efi`) as the
+// volume-relative UEFI path the firmware opens: no leading slash, `\`
+// between names. False without one.
+export fun path(u8* config, text key, u16* out, u64 cap) -> bool {
+    bool found = false
+    unsafe {
+        u64 i = 0
+        while config[i] != 0 {
+            while config[i] == 32 { i++ }
+            u64 word = i
+            while config[i] != 0 && config[i] != 32 { i++ }
+            u64 from = 0
+            if !wordIs(config, word, i, key, &from) { skip }
+            while from < i && (config[from] == '\\' || config[from] == '/') { from++ }
+            u64 n = 0
+            u64 v = from
+            while v < i && n + 1 < cap {
+                u8 c = config[v]
+                if c == '/' { c = '\\' }
+                out[n] = cast<u16>(c)
+                n++
+                v++
+            }
+            out[n] = 0
+            found = n > 0
+        }
+    }
+    return found
+}
+
+// The load options as text, when they are text with a `=` in them (an
+// installed system's boot entry, Limine's cmdline); false otherwise.
+export fun loadOptions(u64 options, u64 size, u8* out, u64 cap) -> bool {
+    unsafe { out[0] = 0 }
+    if options == 0 || size < 4 { return false }
+    bool equals = false
+    unsafe {
+        u16* wide = cast<u16*>(options)
+        u64 count = size / 2
+        u64 n = 0
+        for i in cast<u64>(0)..count {
+            u16 c = wide[i]
+            if c == 0 { break }
+            if (c < 32 && c != 9) || c > 126 { return false }
+            if c == '=' { equals = true }
+            if n + 1 < cap {
+                out[n] = cast<u8>(c)
+                n++
+            }
+        }
+        out[n] = 0
+    }
+    return equals
+}
+
+// "1920x1080": its width and height.
+export fun parseSize(u8* t, u32* width, u32* height) -> bool {
+    u64 w = 0
+    u64 h = 0
+    unsafe {
+        u64 i = 0
+        while t[i] >= '0' && t[i] <= '9' && w < 100000 {
+            w = w * 10 + cast<u64>(t[i] - '0')
+            i++
+        }
+        if t[i] != 'x' && t[i] != 'X' { return false }
+        i++
+        while t[i] >= '0' && t[i] <= '9' && h < 100000 {
+            h = h * 10 + cast<u64>(t[i] - '0')
+            i++
+        }
+        if t[i] != 0 || w == 0 || h == 0 { return false }
+        ~width = cast<u32>(w)
+        ~height = cast<u32>(h)
+    }
+    return true
+}
+
+// Copy a NUL-terminated wide string into `out` (cap units with the NUL).
+export fun copy16(u16* out, u64 cap, u16* s) -> void {
+    unsafe {
+        u64 n = 0
+        while s[n] != 0 && n + 1 < cap {
+            out[n] = s[n]
+            n++
+        }
+        out[n] = 0
+    }
+}
+
+// Append a wide string to `out`.
+export fun append16(u16* out, u64 cap, u16* s) -> void {
+    unsafe {
+        u64 at = length16(out)
+        u64 i = 0
+        while s[i] != 0 && at + 1 < cap {
+            out[at] = s[i]
+            at++
+            i++
+        }
+        out[at] = 0
+    }
+}

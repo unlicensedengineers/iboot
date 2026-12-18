@@ -1,0 +1,281 @@
+// The firmware's tables, for the Insty iboot. Every UEFI service is a function
+// pointer in a table (EFIAPI: the Microsoft x64 convention, fnCall's default
+// on x86_64_efi); the tables are read as arrays of u64 slots. Statuses are the
+// firmware's EFI_STATUS: an error has bit 63 set.
+
+module efi
+
+// A GUID as the firmware lays it out, in four little-endian words.
+export struct Guid { u32 a, u32 b, u32 c, u32 d }
+
+export const u64 SUCCESS = 0
+export const u64 CLoadError = 0x8000000000000001
+export const u64 CBufferTooSmall = 0x8000000000000005
+export const u64 CEndOfFile = 0x800000000000001F
+
+// Memory types (EFI_MEMORY_TYPE).
+export const i64 CLoaderData = 2
+
+// Keys (EFI_INPUT_KEY.ScanCode).
+export const u32 CScanUp = 1
+export const u32 CScanDown = 2
+export const u32 CScanF9 = 0x13
+export const u32 CScanEsc = 0x17
+
+export const u32 CVarNonVolatile = 1
+export const u32 CVarBootserviceAccess = 2
+export const u32 CVarRuntimeAccess = 4
+
+u64 gImage = 0
+u64 gSt = 0
+
+export fun isError(u64 status) -> bool {
+    return (status >> 63) != 0
+}
+
+export fun init(u8* imageHandle, u8* systemTable) -> void {
+    unsafe {
+        gImage = cast<u64>(imageHandle)
+        gSt = cast<u64>(systemTable)
+    }
+}
+
+export fun imageHandle() -> u64 {
+    return gImage
+}
+
+export fun systemTable() -> u64 {
+    return gSt
+}
+
+// A u64 at `addr`; a u32; a u16.
+export fun rd64(u64 addr) -> u64 {
+    unsafe { return ~cast<u64*>(addr) }
+    return 0
+}
+
+export fun rd32(u64 addr) -> u32 {
+    unsafe { return ~cast<u32*>(addr) }
+    return 0
+}
+
+export fun rd16(u64 addr) -> u32 {
+    unsafe { return cast<u32>(~cast<u16*>(addr)) }
+    return 0
+}
+
+export fun wr64(u64 addr, u64 v) -> void {
+    unsafe { ~cast<u64*>(addr) = v }
+}
+
+// Slot `i` of the table at `table`.
+fun slot(u64 table, i64 i) -> u64 {
+    return rd64(table + cast<u64>(i) * 8)
+}
+
+// System table: 3 FirmwareVendor, 6 ConIn, 8 ConOut, 11 RuntimeServices,
+// 12 BootServices, 13 NumberOfTableEntries, 14 ConfigurationTable.
+export fun firmwareVendor() -> u64 { return slot(gSt, 3) }
+export fun conIn() -> u64 { return slot(gSt, 6) }
+export fun conOut() -> u64 { return slot(gSt, 8) }
+export fun runtime() -> u64 { return slot(gSt, 11) }
+export fun boot() -> u64 { return slot(gSt, 12) }
+export fun configCount() -> u64 { return slot(gSt, 13) }
+export fun configTable() -> u64 { return slot(gSt, 14) }
+
+// --- the text console ---------------------------------------------------------
+// SimpleTextOutput: 1 OutputString, 3 QueryMode, 6 ClearScreen,
+// 7 SetCursorPosition, 8 EnableCursor, 9 Mode (MaxMode i32, Mode i32).
+
+export fun outString(u16* s) -> void {
+    u64 co = conOut()
+    if co == 0 { return }
+    unsafe { fnCall<u64>(slot(co, 1), co, cast<u64>(s)) }
+}
+
+export fun clearScreen() -> void {
+    u64 co = conOut()
+    if co == 0 { return }
+    unsafe { fnCall<u64>(slot(co, 6), co) }
+}
+
+export fun enableCursor(bool on) -> void {
+    u64 co = conOut()
+    if co == 0 { return }
+    u64 v = 0
+    if on { v = 1 }
+    unsafe { fnCall<u64>(slot(co, 8), co, v) }
+}
+
+export fun setCursor(u64 col, u64 row) -> void {
+    u64 co = conOut()
+    if co == 0 { return }
+    unsafe { fnCall<u64>(slot(co, 7), co, col, row) }
+}
+
+// The text grid of the console's current mode; false when it cannot say.
+export fun textSize(u64* cols, u64* rows) -> bool {
+    u64 co = conOut()
+    if co == 0 { return false }
+    u64 mode = slot(co, 9)
+    if mode == 0 { return false }
+    u64 current = cast<u64>(rd32(mode + 4))
+    unsafe {
+        u64 status = fnCall<u64>(slot(co, 3), co, current, cast<u64>(cols), cast<u64>(rows))
+        return !isError(status)
+    }
+    return false
+}
+
+// One key from ConIn (SimpleTextInput slot 1, ReadKeyStroke); false when none
+// is waiting.
+export fun readKey(u32* scan, u32* ch) -> bool {
+    u64 ci = conIn()
+    if ci == 0 { return false }
+    u32 key = 0
+    unsafe {
+        u64 status = fnCall<u64>(slot(ci, 1), ci, cast<u64>(&key))
+        if isError(status) { return false }
+        ~scan = key & 0xFFFF
+        ~ch = key >> 16
+    }
+    return true
+}
+
+// --- boot services ------------------------------------------------------------
+// 5 AllocatePages, 6 FreePages, 7 GetMemoryMap, 8 AllocatePool, 9 FreePool,
+// 19 HandleProtocol, 29 ExitBootServices, 31 Stall, 32 SetWatchdogTimer,
+// 40 LocateProtocol.
+
+export fun stall(u64 microseconds) -> void {
+    unsafe { fnCall<u64>(slot(boot(), 31), microseconds) }
+}
+
+export fun noWatchdog() -> void {
+    unsafe { fnCall<u64>(slot(boot(), 32), 0, 0, 0, 0) }
+}
+
+export fun allocPool(u64 size, u64* out) -> u64 {
+    unsafe { return fnCall<u64>(slot(boot(), 8), CLoaderData, size, cast<u64>(out)) }
+    return CLoadError
+}
+
+export fun freePool(u64 p) -> void {
+    unsafe { fnCall<u64>(slot(boot(), 9), p) }
+}
+
+// `how`: 0 any pages, 2 exactly at *address.
+export fun allocPages(i64 how, u64 pages, u64* address) -> u64 {
+    unsafe { return fnCall<u64>(slot(boot(), 5), how, CLoaderData, pages, cast<u64>(address)) }
+    return CLoadError
+}
+
+export fun freePages(u64 address, u64 pages) -> void {
+    unsafe { fnCall<u64>(slot(boot(), 6), address, pages) }
+}
+
+export fun memoryMap(u64* size, u64 buffer, u64* key, u64* descSize, u32* descVersion) -> u64 {
+    unsafe {
+        return fnCall<u64>(slot(boot(), 7), cast<u64>(size), buffer, cast<u64>(key),
+                           cast<u64>(descSize), cast<u64>(descVersion))
+    }
+    return CLoadError
+}
+
+export fun exitBootServices(u64 mapKey) -> u64 {
+    unsafe { return fnCall<u64>(slot(boot(), 29), gImage, mapKey) }
+    return CLoadError
+}
+
+export fun handleProtocol(u64 handle, Guid* guid, u64* out) -> u64 {
+    unsafe { return fnCall<u64>(slot(boot(), 19), handle, cast<u64>(guid), cast<u64>(out)) }
+    return CLoadError
+}
+
+export fun locateProtocol(Guid* guid, u64* out) -> u64 {
+    unsafe { return fnCall<u64>(slot(boot(), 40), cast<u64>(guid), 0, cast<u64>(out)) }
+    return CLoadError
+}
+
+// --- runtime services ---------------------------------------------------------
+// 9 GetVariable, 11 SetVariable, 13 ResetSystem.
+
+export fun getVariable(u16* name, Guid* vendor, u64* size, u64 data) -> u64 {
+    u32 attributes = 0
+    unsafe {
+        return fnCall<u64>(slot(runtime(), 9), cast<u64>(name), cast<u64>(vendor),
+                           cast<u64>(&attributes), cast<u64>(size), data)
+    }
+    return CLoadError
+}
+
+export fun setVariable(u16* name, Guid* vendor, u32 attributes, u64 size, u64 data) -> u64 {
+    unsafe {
+        return fnCall<u64>(slot(runtime(), 11), cast<u64>(name), cast<u64>(vendor),
+                           cast<u64>(attributes), size, data)
+    }
+    return CLoadError
+}
+
+// A cold restart; does not return.
+export fun reset() -> void {
+    unsafe { fnCall<u64>(slot(runtime(), 13), 0, 0, 0, 0) }
+}
+
+// --- files on the volume iboot was loaded from --------------------------------
+// LoadedImage: 24 DeviceHandle, 48 LoadOptionsSize (u32), 56 LoadOptions,
+// 64 ImageBase. SimpleFileSystem: 1 OpenVolume. File: 1 Open, 2 Close,
+// 4 Read, 8 GetInfo (EFI_FILE_INFO: FileSize at 8).
+
+export fun loadedImage(u64* out) -> u64 {
+    Guid g = Guid{ a: 0x5b1b31a1, b: 0x11d29562, c: 0xa0003f8e, d: 0x3b7269c9 }
+    return handleProtocol(gImage, &g, out)
+}
+
+export fun fileClose(u64 file) -> void {
+    unsafe { fnCall<u64>(slot(file, 2), file) }
+}
+
+// Open `path` (volume-relative, read-only) and its size. On success the
+// caller closes *file.
+export fun openFile(u16* path, u64* file, u64* size) -> u64 {
+    u64 image = 0
+    u64 status = loadedImage(&image)
+    if isError(status) { return status }
+    Guid sfsGuid = Guid{ a: 0x964e5b22, b: 0x11d26459, c: 0xa000398e, d: 0x3b7269c9 }
+    u64 fs = 0
+    status = handleProtocol(rd64(image + 24), &sfsGuid, &fs)
+    if isError(status) { return status }
+    u64 root = 0
+    unsafe { status = fnCall<u64>(slot(fs, 1), fs, cast<u64>(&root)) }
+    if isError(status) { return status }
+    u64 f = 0
+    unsafe { status = fnCall<u64>(slot(root, 1), root, cast<u64>(&f), cast<u64>(path), 1, 0) }
+    if isError(status) {
+        fileClose(root)
+        return status
+    }
+    Guid infoGuid = Guid{ a: 0x09576e92, b: 0x11d26d3f, c: 0xa000398e, d: 0x3b7269c9 }
+    u64[48] info
+    u64 infoSize = 384
+    unsafe {
+        status = fnCall<u64>(slot(f, 8), f, cast<u64>(&infoGuid), cast<u64>(&infoSize),
+                             cast<u64>(info.ptr))
+    }
+    fileClose(root)
+    if isError(status) {
+        fileClose(f)
+        return status
+    }
+    unsafe {
+        ~size = info[1]
+        ~file = f
+    }
+    return SUCCESS
+}
+
+// Read up to *size bytes into `buffer`; *size becomes what was read.
+export fun fileRead(u64 file, u64* size, u64 buffer) -> u64 {
+    unsafe { return fnCall<u64>(slot(file, 4), file, cast<u64>(size), buffer) }
+    return CLoadError
+}

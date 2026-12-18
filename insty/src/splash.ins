@@ -1,0 +1,182 @@
+// The boot screen (include/iboot/splash.hpp, which the kernel shares; this
+// draws the same picture): the mark, a spinner under it and "Starting Zandex"
+// near the bottom, dark or light. Positions follow the 900 px high design.
+
+module splash
+
+import art
+
+export const i64 CSpinnerRadius = 12
+
+// A 32-bit framebuffer: 0x00RRGGBB (`rgb` false, UEFI's BGR reserved) or
+// 0x00BBGGRR (`rgb`). `light`: the light boot screen.
+export struct Target {
+    u64 pixels
+    i64 width
+    i64 height
+    i64 pitch
+    bool rgb
+    bool light
+}
+
+export struct Rgb { i64 r, i64 g, i64 b }
+
+// background, the mark, the text, the spinner and its track
+export struct Look { Rgb background, Rgb mark, Rgb text, Rgb spin, Rgb track }
+
+export struct Layout { i64 markX, i64 markY, i64 spinX, i64 spinY, i64 startX, i64 startY }
+
+export fun rgb(i64 r, i64 g, i64 b) -> Rgb {
+    return Rgb{ r: r, g: g, b: b }
+}
+
+export fun dark() -> Look {
+    return Look{ background: rgb(0x04, 0x07, 0x0d), mark: rgb(0xee, 0xf1, 0xf6), text: rgb(0x9a, 0xa3, 0xb2),
+                 spin: rgb(0x2d, 0x62, 0xf0), track: rgb(0x1b, 0x21, 0x30) }
+}
+
+export fun light() -> Look {
+    return Look{ background: rgb(0xdc, 0xe3, 0xee), mark: rgb(0x0b, 0x11, 0x1c), text: rgb(0x3f, 0x47, 0x56),
+                 spin: rgb(0x24, 0x57, 0xe6), track: rgb(0xc6, 0xce, 0xda) }
+}
+
+export fun look(Target* t) -> Look {
+    if t.light { return light() }
+    return dark()
+}
+
+export fun layout(i64 width, i64 height) -> Layout {
+    Art mark = artMark()
+    Art start = artStart()
+    return Layout{ markX: width / 2 - mark.w / 2, markY: height * 404 / 900 - mark.h / 2,
+                   spinX: width / 2, spinY: height * 488 / 900,
+                   startX: width / 2 - start.w / 2, startY: height * 810 / 900 - start.h / 2 }
+}
+
+fun pack(Target* t, Rgb c) -> u32 {
+    u32 r = cast<u32>(c.r)
+    u32 g = cast<u32>(c.g)
+    u32 b = cast<u32>(c.b)
+    if t.rgb { return (b << 16) | (g << 8) | r }
+    return (r << 16) | (g << 8) | b
+}
+
+export fun fill(Target* t, i64 x, i64 y, i64 w, i64 h, Rgb c) -> void {
+    if x < 0 {
+        w = w + x
+        x = 0
+    }
+    if y < 0 {
+        h = h + y
+        y = 0
+    }
+    if x + w > t.width { w = t.width - x }
+    if y + h > t.height { h = t.height - y }
+    if w <= 0 || h <= 0 { return }
+    u32 v = pack(t, c)
+    unsafe {
+        for row in 0..h {
+            u32* p = cast<u32*>(t.pixels) + (y + row) * t.pitch + x
+            for col in 0..w {
+                p[col] = v
+            }
+        }
+    }
+}
+
+// `from` mixed toward `to` by a / 255.
+export fun mix(Rgb from, Rgb to, i64 a) -> Rgb {
+    return Rgb{ r: from.r + (to.r - from.r) * a / 255, g: from.g + (to.g - from.g) * a / 255,
+                b: from.b + (to.b - from.b) * a / 255 }
+}
+
+// A picture (one coverage byte a pixel, `stride` bytes a row) in `ink`, mixed
+// from `under`, at (x, y).
+export fun pictureOn(Target* t, u8* px, i64 stride, i64 w, i64 h, i64 x, i64 y, Rgb under, Rgb ink) -> void {
+    unsafe {
+        for row in 0..h {
+            i64 py = y + row
+            if py < 0 || py >= t.height { skip }
+            u32* line = cast<u32*>(t.pixels) + py * t.pitch
+            for col in 0..w {
+                i64 pxX = x + col
+                if pxX < 0 || pxX >= t.width { skip }
+                i64 a = cast<i64>(px[row * stride + col])
+                line[pxX] = pack(t, mix(under, ink, a))
+            }
+        }
+    }
+}
+
+export fun picture(Target* t, Art a, i64 x, i64 y, Rgb ink) -> void {
+    pictureOn(t, a.px, a.w, a.w, a.h, x, y, look(t).background, ink)
+}
+
+// The angle of (dx, dy) in degrees, 0 straight up, clockwise (to about 5).
+fun angleOf(i64 dx, i64 dy) -> i64 {
+    i64 ax = dx
+    if ax < 0 { ax = 0 - ax }
+    i64 ay = dy
+    if ay < 0 { ay = 0 - ay }
+    i64 lo = ax
+    i64 hi = ay
+    if ax >= ay {
+        lo = ay
+        hi = ax
+    }
+    i64 a = 0
+    if hi != 0 {
+        // tan(5k degrees) x 100
+        i64[10] tan = [0, 9, 18, 27, 36, 47, 58, 70, 84, 100]
+        i64 ratio = lo * 100 / hi
+        while a < 9 && tan[a + 1] <= ratio { a++ }
+        a = a * 5
+    }
+    i64 base = a
+    if ax > ay { base = 90 - a }
+    if dx >= 0 && dy < 0 { return base }
+    if dx >= 0 { return 180 - base }
+    if dy >= 0 { return 180 + base }
+    return 360 - base
+}
+
+// The spinner: a ring, half of it in the accent, turned by `step` (0-1000:
+// three turns over the boot); four samples a pixel smooth its edges.
+export fun spinner(Target* t, i64 step) -> void {
+    Layout l = layout(t.width, t.height)
+    Look k = look(t)
+    i64 start = (step * 3 * 360 / 1000) % 360
+    // In quarter pixels: the ring is 2.5 px wide inside a 12 px radius.
+    i64 outer = CSpinnerRadius * 4
+    i64 inner = CSpinnerRadius * 4 - 10
+    i64 y = 0 - CSpinnerRadius - 1
+    while y <= CSpinnerRadius {
+        i64 x = 0 - CSpinnerRadius - 1
+        while x <= CSpinnerRadius {
+            i64 inside = 0
+            for s in 0..4 {
+                i64 sx = x * 4 + 1 + (s & 1) * 2
+                i64 sy = y * 4 + 1 + (s >> 1) * 2
+                i64 d2 = sx * sx + sy * sy
+                if d2 <= outer * outer && d2 >= inner * inner { inside++ }
+            }
+            i64 a = angleOf(x, y) - start
+            while a < 0 { a = a + 360 }
+            Rgb ring = k.track
+            if a < 180 { ring = k.spin }
+            fill(t, l.spinX + x, l.spinY + y, 1, 1, mix(k.background, ring, inside * 255 / 4))
+            x++
+        }
+        y++
+    }
+}
+
+// The whole screen.
+export fun draw(Target* t, i64 step) -> void {
+    Look k = look(t)
+    fill(t, 0, 0, t.width, t.height, k.background)
+    Layout l = layout(t.width, t.height)
+    picture(t, artMark(), l.markX, l.markY, k.mark)
+    picture(t, artStart(), l.startX, l.startY, k.text)
+    spinner(t, step)
+}

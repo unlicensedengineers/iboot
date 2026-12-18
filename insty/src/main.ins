@@ -1,0 +1,944 @@
+// iboot in Insty: Zandex's UEFI boot loader (src/loader.cpp, src/boot.cpp).
+// It reads the boot configuration (\EFI\InstantOS\iboot.cfg, then the load
+// options), sets the screen's mode, draws the boot screen, offers
+// Troubleshoot (F9, or after two failed starts of a new version), reads the
+// kernel (a PE32+ image: mapped and relocated) and the INITRD (unpacked when
+// LZ4-packed), fills BootInfo, leaves boot services and enters the kernel.
+//
+//   insty --target x86_64_efi -L insty/src insty/src/main.ins -o BOOTX64.EFI
+
+module main
+
+import std::coff
+import config
+import efi
+import lz4
+import splash
+import troubleshoot
+
+// --- BootInfo (include/iboot/memory.hpp; the kernel reads it) -----------------
+
+const u32 CMemFree = 1
+const u32 CMemMMIO = 7
+const u32 CMemReserved = 8
+
+const u32 CFbRGB = 0
+const u32 CFbBGR = 1
+const u32 CFbBitmask = 2
+const u32 CFbBLTOnly = 3
+
+struct MemoryRegion { u64 base, u64 pages, u32 kind, u32 pad }
+
+struct MemoryMap {
+    MemoryRegion* regions
+    u64 count
+    u64 capacity
+    u64 totalBytes
+    u64 freeBytes
+    u64 kernelBytes
+    u64 reservedBytes
+}
+
+struct Framebuffer {
+    u64 base
+    u64 size
+    u32 width
+    u32 height
+    u32 pixelsPerScanLine
+    u32 format
+    u32 redMask
+    u32 greenMask
+    u32 blueMask
+}
+
+struct BootInfo {
+    MemoryMap memoryMap
+    Framebuffer framebuffer
+    u64 kernelBase
+    u64 kernelSize
+    u64 rsdp
+    u64 initrdBase
+    u64 initrdSize
+    u64 imageBase
+    u64 configMagic
+    u8[1024] config
+    u64 efiMagic
+    u64 efiSystemTable
+    u64 splashMagic
+    u32 splashState
+    u32 splashPermille
+}
+
+const u64 CBootSplashMagic = 0x3130485341504C53   // "SLPASH01"
+const u64 CBootConfigMagic = 0x31474643544F4F42   // "BOOTCFG1"
+const u64 CBootEFIMagic = 0x3154524954524645      // "EFRTIRT1"
+
+// --- the boot screen and the messages -------------------------------------------
+//
+// Nothing is printed while the picture shows: the messages go to a backlog,
+// which Esc (polled while files are read) puts on the screen, as do a failure
+// and splash=off.
+
+bool gOn = false          // drawn
+bool gDetails = false     // the text is on the screen
+bool gQuiet = true        // messages held back
+i64 gPermille = 0
+Target gTarget
+
+u16[6144] gBacklog
+u64 gBacklogLength = 0
+u16[160] gLastLine
+u16[160] gLine
+u64 gLineLength = 0
+
+fun showDetails() -> void {
+    if gDetails { return }
+    gDetails = true
+    gQuiet = false
+    if gOn {
+        // (the firmware's ClearScreen clears its text area only)
+        fill(&gTarget, 0, 0, gTarget.width, gTarget.height, rgb(0, 0, 0))
+    }
+    efi.clearScreen()
+    gBacklog[gBacklogLength] = 0
+    efi.outString(gBacklog.ptr)
+}
+
+fun progress(i64 permille) -> void {
+    if !gOn || gDetails || permille <= gPermille { return }
+    gPermille = permille
+    spinner(&gTarget, permille)
+}
+
+// A message: kept in the backlog and, without its "[iBoot] ", as the last
+// line (a failure's reason), unless it is the generic "Error"/"Kernel" one.
+fun say(u16* msg) -> void {
+    unsafe {
+        u64 i = 0
+        while msg[i] != 0 && gBacklogLength + 1 < 6144 {
+            gBacklog[gBacklogLength] = msg[i]
+            gBacklogLength++
+            i++
+        }
+        i = 0
+        while msg[i] != 0 {
+            u16 c = msg[i]
+            i++
+            if c == 13 { skip }
+            if c != 10 {
+                if gLineLength + 1 < 160 {
+                    gLine[gLineLength] = c
+                    gLineLength++
+                }
+                skip
+            }
+            gLine[gLineLength] = 0
+            u64 from = 0
+            if gLine[0] == '[' {
+                while gLine[from] != 0 && gLine[from] != ']' { from++ }
+                if gLine[from] == ']' { from++ }
+                while gLine[from] == ' ' { from++ }
+            }
+            bool generic = (gLine[from] == 'E' && gLine[from + 1] == 'r' && gLine[from + 2] == 'r') ||
+                           (gLine[from] == 'K' && gLine[from + 1] == 'e' && gLine[from + 2] == 'r')
+            if !generic && gLine[from] != 0 {
+                u64 n = 0
+                u64 k = from
+                while gLine[k] != 0 && n + 1 < 160 {
+                    gLastLine[n] = gLine[k]
+                    n++
+                    k++
+                }
+                gLastLine[n] = 0
+            }
+            gLineLength = 0
+        }
+    }
+    if !gQuiet { efi.outString(msg) }
+}
+
+fun pollEscape() -> void {
+    if !gOn || gDetails { return }
+    u32 scan = 0
+    u32 ch = 0
+    while efi.readKey(&scan, &ch) {
+        if scan == CScanEsc {
+            showDetails()
+            return
+        }
+    }
+}
+
+// --- firmware variables ---------------------------------------------------------
+
+fun zandexGuid() -> Guid {
+    return Guid{ a: 0x5a1d3e9c, b: 0x4c8e7b42, c: 0x0d2a169f, d: 0x713c8b6e }
+}
+
+fun globalGuid() -> Guid {
+    return Guid{ a: 0x8be4df61, b: 0x11d293ca, c: 0xe0000daa, d: 0x8c2b0398 }
+}
+
+// ZandexBootLook: "light" or "dark", set by the settings service. Missing or
+// unreadable: dark.
+fun bootLookIsLight() -> bool {
+    Guid g = zandexGuid()
+    u8[16] value
+    u64 size = 15
+    u64 status = 0
+    unsafe { status = efi.getVariable(@utf16("ZandexBootLook"), &g, &size, cast<u64>(value.ptr)) }
+    return !isError(status) && size >= 5 && value[0] == 'l' && value[1] == 'i' && value[2] == 'g' &&
+           value[3] == 'h' && value[4] == 't'
+}
+
+// ZandexBootTries counts the starts since an update was installed that did not
+// reach the desktop; counted only while \EFI\InstantOS\previous exists.
+fun bootTries() -> u64 {
+    Guid g = zandexGuid()
+    u8[8] value
+    u64 size = 1
+    unsafe {
+        if isError(efi.getVariable(@utf16("ZandexBootTries"), &g, &size, cast<u64>(value.ptr))) { return 0 }
+    }
+    return cast<u64>(value[0])
+}
+
+fun setBootTries(u64 tries) -> void {
+    Guid g = zandexGuid()
+    u8[8] value
+    value[0] = cast<u8>(tries)
+    unsafe {
+        efi.setVariable(@utf16("ZandexBootTries"), &g, CVarNonVolatile | CVarBootserviceAccess | CVarRuntimeAccess,
+                         1, cast<u64>(value.ptr))
+    }
+}
+
+// Whether the firmware can be asked to open its own settings at the next start.
+fun firmwareUiSupported() -> bool {
+    Guid g = globalGuid()
+    u64 value = 0
+    u64 size = 8
+    unsafe {
+        if isError(efi.getVariable(@utf16("OsIndicationsSupported"), &g, &size, cast<u64>(&value))) { return false }
+    }
+    return (value & 1) != 0
+}
+
+fun restartToFirmware() -> void {
+    Guid g = globalGuid()
+    u64 value = 0
+    u64 size = 8
+    unsafe {
+        if isError(efi.getVariable(@utf16("OsIndications"), &g, &size, cast<u64>(&value))) { value = 0 }
+        value = value | 1
+        efi.setVariable(@utf16("OsIndications"), &g, CVarNonVolatile | CVarBootserviceAccess | CVarRuntimeAccess,
+                         8, cast<u64>(&value))
+    }
+    efi.reset()
+}
+
+// The menu; the item chosen (Continue for Esc).
+fun runTroubleshoot(State* s) -> i64 {
+    if !gOn {
+        // no picture to draw on (splash=off, no GOP): continue as asked
+        return CONTINUE
+    }
+    troubleshoot.draw(&gTarget, s)
+    i64 tenths = 0
+    loop {
+        u32 scan = 0
+        u32 ch = 0
+        bool changed = false
+        while efi.readKey(&scan, &ch) {
+            if s.countdown >= 0 {
+                s.countdown = -1   // someone is here: no more counting
+                changed = true
+            }
+            if scan == CScanEsc { return CONTINUE }
+            if ch == 13 { return s.selected }
+            i64 step = 0
+            if scan == CScanUp { step = -1 }
+            if scan == CScanDown { step = 1 }
+            if step != 0 {
+                i64 next = s.selected
+                for n in 0..CItemCount {
+                    next = (next + step + CItemCount) % CItemCount
+                    if enabled(s, next) { break }
+                }
+                s.selected = next
+                changed = true
+            }
+        }
+        if s.countdown >= 0 {
+            tenths++
+            if tenths % 10 == 0 {
+                s.countdown = s.countdown - 1
+                if s.countdown < 0 { return CGoBack }
+                changed = true
+            }
+        }
+        if changed { troubleshoot.draw(&gTarget, s) }
+        efi.stall(100000)
+    }
+    return CONTINUE
+}
+
+// --- the framebuffer's mode ---------------------------------------------------
+//
+// video=firmware keeps the firmware's mode, video=max the largest, video=WxH
+// that one; otherwise on real hardware the monitor's native mode (EDID's first
+// detailed timing), under a hypervisor 1280x720 (else the largest 16:9).
+
+fun is16By9(u64 w, u64 h) -> bool {
+    return h != 0 && w * 9 == h * 16
+}
+
+fun startsWith(u64 wide, text prefix) -> bool {
+    if wide == 0 { return false }
+    unsafe {
+        u16* w = cast<u16*>(wide)
+        u8* p = cast<u8*>(prefix)
+        u64 i = 0
+        while p[i] != 0 {
+            if w[i] != cast<u16>(p[i]) { return false }
+            i++
+        }
+    }
+    return true
+}
+
+// CPUID's hypervisor bit, or (WHPX sets none) a virtual machine's firmware.
+fun underHypervisor() -> bool {
+    i64 c = 0
+    unsafe {
+        asm [keep(rax), keep(rbx), keep(rcx), keep(rdx)](
+            mov eax, 1
+            xor ecx, ecx
+            cpuid
+            mov $c, rcx
+        )
+    }
+    if ((c >> 31) & 1) != 0 { return true }
+    u64 vendor = efi.firmwareVendor()
+    return startsWith(vendor, "EDK II") || startsWith(vendor, "VMware") || startsWith(vendor, "innotek") ||
+           startsWith(vendor, "BHYVE") || startsWith(vendor, "Parallels")
+}
+
+// The monitor's native size: the first detailed timing of its EDID.
+fun edidNativeSize(u64* width, u64* height) -> bool {
+    Guid active = Guid{ a: 0xbd8c1056, b: 0x44ec9f36, c: 0x33a6a892, d: 0x8679817f }
+    Guid discovered = Guid{ a: 0x1c0c34f6, b: 0x41fad380, c: 0xd08a49a0, d: 0xaa661a6c }
+    for which in 0..2 {
+        Guid g = active
+        if which == 1 { g = discovered }
+        u64 edid = 0
+        if isError(efi.locateProtocol(&g, &edid)) || edid == 0 { skip }
+        u64 bytes = rd64(edid + 8)
+        if bytes == 0 || rd32(edid) < 128 { skip }
+        unsafe {
+            u8* dtd = cast<u8*>(bytes + 54)
+            if dtd[0] == 0 && dtd[1] == 0 { skip }   // a display descriptor
+            u64 w = cast<u64>(dtd[2]) | ((cast<u64>(dtd[4]) & 0xF0) << 4)
+            u64 h = cast<u64>(dtd[5]) | ((cast<u64>(dtd[7]) & 0xF0) << 4)
+            if w >= 320 && h >= 200 {
+                ~width = w
+                ~height = h
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// GOP: 0 QueryMode, 1 SetMode, 3 Mode. Mode: MaxMode u32 @0, Mode u32 @4,
+// Info @8, FrameBufferBase @24, FrameBufferSize @32. Info:
+// HorizontalResolution @4, VerticalResolution @8, PixelFormat @12, the masks
+// @16/20/24, PixelsPerScanLine @32.
+
+fun chooseMode(u64 gop, u8* cfg, u8* report, u64 cap) -> void {
+    u64 mode = rd64(gop + 24)
+    if mode == 0 { return }
+    u8[24] video
+    config.value(cfg, "video", video.ptr, 24)
+    u32 wantW = 0
+    u32 wantH = 0
+    bool firmware = video[0] == 'f'
+    bool largest = video[0] == 'm'
+    bool exact = config.parseSize(video.ptr, &wantW, &wantH)
+    bool virtualMachine = underHypervisor()
+    u64 nativeW = 0
+    u64 nativeH = 0
+    bool haveNative = edidNativeSize(&nativeW, &nativeH)
+
+    u64 current = cast<u64>(rd32(mode + 4))
+    u64 best = current
+    u64 bestScore = 0
+    unsafe { report[0] = 0 }
+    config.appendText(report, cap, "gop=")
+    u64 maxMode = cast<u64>(rd32(mode))
+    for index in cast<u64>(0)..maxMode {
+        u64 info = 0
+        u64 infoSize = 0
+        u64 status = 0
+        unsafe {
+            status = fnCall<u64>(rd64(gop), gop, index, cast<u64>(&infoSize), cast<u64>(&info))
+        }
+        if isError(status) || info == 0 { skip }
+        u64 w = cast<u64>(rd32(info + 4))
+        u64 h = cast<u64>(rd32(info + 8))
+        bool usable = rd32(info + 12) != CFbBLTOnly
+        efi.freePool(info)
+        if index != 0 { config.appendText(report, cap, ",") }
+        config.appendNumber(report, cap, w)
+        config.appendText(report, cap, "x")
+        config.appendNumber(report, cap, h)
+        if !usable || firmware { skip }
+        // A score per rule; the highest wins (0: not a candidate).
+        u64 pixels = w * h
+        u64 score = 0
+        if exact {
+            if w == cast<u64>(wantW) && h == cast<u64>(wantH) { score = 1 }
+        } else if largest {
+            score = pixels
+        } else if virtualMachine {
+            if w == 1280 && h == 720 {
+                score = cast<u64>(1) << 62
+            } else if is16By9(w, h) {
+                score = pixels
+            }
+        } else if haveNative {
+            if w == nativeW && h == nativeH {
+                score = cast<u64>(1) << 62
+            } else if w <= nativeW && h <= nativeH {
+                score = (cast<u64>(1) << 40) + pixels
+            } else {
+                score = pixels
+            }
+        } else {
+            score = pixels
+        }
+        if score > bestScore {
+            bestScore = score
+            best = index
+        }
+    }
+    if haveNative {
+        config.appendText(report, cap, " edid=")
+        config.appendNumber(report, cap, nativeW)
+        config.appendText(report, cap, "x")
+        config.appendNumber(report, cap, nativeH)
+    }
+    if bestScore != 0 && best != current {
+        u64 status = 0
+        unsafe { status = fnCall<u64>(rd64(gop + 8), gop, best) }
+        if isError(status) { efi.outString(@utf16("[iBoot] Warning: failed to switch GOP framebuffer mode\r\n")) }
+    }
+    mode = rd64(gop + 24)
+    u64 info = rd64(mode + 8)
+    config.appendText(report, cap, " gopmode=")
+    if info != 0 {
+        config.appendNumber(report, cap, cast<u64>(rd32(info + 4)))
+        config.appendText(report, cap, "x")
+        config.appendNumber(report, cap, cast<u64>(rd32(info + 8)))
+    } else {
+        config.appendText(report, cap, "0x0")
+    }
+}
+
+// --- files ----------------------------------------------------------------------
+
+// Read `size` bytes of `file` into a new pool buffer, in 4 MiB pieces so the
+// bar moves and Esc is seen; `from`..`to` the bar's permille (-1: none).
+fun readFile(u64 file, u64 size, u64* out, i64 from, i64 to) -> u64 {
+    u64 buffer = 0
+    u64 status = efi.allocPool(size, &buffer)
+    if isError(status) { return status }
+    u64 piece = 4 * 1024 * 1024
+    u64 done = 0
+    while done < size {
+        u64 n = size - done
+        if n > piece { n = piece }
+        status = efi.fileRead(file, &n, buffer + done)
+        if isError(status) || n == 0 {
+            efi.freePool(buffer)
+            if isError(status) { return status }
+            return CEndOfFile
+        }
+        done = done + n
+        if from >= 0 {
+            progress(from + cast<i64>(cast<u64>(to - from) * done / size))
+        }
+        pollEscape()
+    }
+    unsafe { ~out = buffer }
+    return SUCCESS
+}
+
+fun fileExists(u16* path) -> bool {
+    u64 f = 0
+    u64 size = 0
+    if isError(efi.openFile(path, &f, &size)) { return false }
+    efi.fileClose(f)
+    return true
+}
+
+fun isGuid(u64 g, u32 a, u32 b, u32 c, u32 d) -> bool {
+    return rd32(g) == a && rd32(g + 4) == b && rd32(g + 8) == c && rd32(g + 12) == d
+}
+
+// --- the boot -------------------------------------------------------------------
+
+u8[1024] gConfig
+u8[1024] gOptions
+u8[320] gVideoReport
+u16[260] gKernelPath
+u16[260] gInitrdPath
+u16[280] gMarker
+u16[280] gOldKernel
+u16[280] gOldInitrd
+
+fun loadAndBoot() -> u64 {
+    u64 image = 0
+    efi.loadedImage(&image)
+    u64 runtimeBase = 0
+    if image != 0 { runtimeBase = rd64(image + 64) }
+
+    // The boot configuration: iboot.cfg, then the load options.
+    gConfig[0] = 0
+    u64 cfgFile = 0
+    u64 cfgSize = 0
+    if !isError(efi.openFile(@utf16("EFI\\InstantOS\\iboot.cfg"), &cfgFile, &cfgSize)) {
+        u64 buffer = 0
+        if cfgSize > 0 && cfgSize < 64 * 1024 && !isError(readFile(cfgFile, cfgSize, &buffer, -1, -1)) {
+            unsafe { appendConfig(gConfig.ptr, 1024, cast<u8*>(buffer), cfgSize) }
+            efi.freePool(buffer)
+            say(@utf16("[iBoot] iboot.cfg read.\r\n"))
+        }
+        efi.fileClose(cfgFile)
+    }
+    if image != 0 && config.loadOptions(rd64(image + 56), cast<u64>(rd32(image + 48)), gOptions.ptr, 1024) {
+        appendConfig(gConfig.ptr, 1024, gOptions.ptr, length(gOptions.ptr))
+        say(@utf16("[iBoot] load options read.\r\n"))
+    }
+
+    // The kernel and the INITRD: \EFI\BOOT's unless the configuration names
+    // others (an installed system's boot entry does).
+    if !config.path(gConfig.ptr, "kernel", gKernelPath.ptr, 260) {
+        copy16(gKernelPath.ptr, 260, @utf16("EFI\\BOOT\\INSTANTOS.EFI"))
+    }
+    if !config.path(gConfig.ptr, "initrd", gInitrdPath.ptr, 260) {
+        copy16(gInitrdPath.ptr, 260, @utf16("EFI\\BOOT\\INITRD"))
+    }
+
+    // The screen's mode, then the boot screen over it (splash=off keeps the text).
+    Framebuffer fb
+    Guid gopGuid = Guid{ a: 0x9042a9de, b: 0x4a3823dc, c: 0xde7afb96, d: 0x6a5180d0 }
+    u64 gop = 0
+    gVideoReport[0] = 0
+    if !isError(efi.locateProtocol(&gopGuid, &gop)) && gop != 0 {
+        chooseMode(gop, gConfig.ptr, gVideoReport.ptr, 320)
+        u64 mode = rd64(gop + 24)
+        u64 info = rd64(mode + 8)
+        fb.base = rd64(mode + 24)
+        fb.size = rd64(mode + 32)
+        fb.width = rd32(info + 4)
+        fb.height = rd32(info + 8)
+        fb.pixelsPerScanLine = rd32(info + 32)
+        u32 format = rd32(info + 12)
+        if format == 0 {
+            fb.format = CFbRGB
+        } else if format == 1 {
+            fb.format = CFbBGR
+        } else if format == 2 {
+            fb.format = CFbBitmask
+            fb.redMask = rd32(info + 16)
+            fb.greenMask = rd32(info + 20)
+            fb.blueMask = rd32(info + 24)
+        } else {
+            fb.format = CFbBLTOnly
+        }
+        say(@utf16("[iBoot] Framebuffer acquired.\r\n"))
+    } else {
+        say(@utf16("[iBoot] Warning: GOP not found, no framebuffer.\r\n"))
+    }
+    u8[8] splashValue
+    config.value(gConfig.ptr, "splash", splashValue.ptr, 8)
+    bool off = splashValue[0] == 'o' && splashValue[1] == 'f'
+    if !off && fb.base != 0 && (fb.format == CFbBGR || fb.format == CFbRGB) {
+        gOn = true
+        gTarget.pixels = fb.base
+        gTarget.width = cast<i64>(fb.width)
+        gTarget.height = cast<i64>(fb.height)
+        gTarget.pitch = cast<i64>(fb.pixelsPerScanLine)
+        gTarget.rgb = fb.format == CFbRGB
+        gTarget.light = bootLookIsLight()
+        efi.enableCursor(false)
+        splash.draw(&gTarget, 0)
+        pollEscape()
+    } else {
+        showDetails()   // the text, as before
+    }
+
+    // Troubleshoot: F9 now (keys typed while the firmware started are
+    // waiting), or by itself after two failed starts of a new version.
+    u64 slash = 0
+    u64 n = length16(gKernelPath.ptr)
+    for i in cast<u64>(0)..n {
+        if gKernelPath[i] == '\\' { slash = i + 1 }
+    }
+    for i in cast<u64>(0)..slash {
+        gMarker[i] = gKernelPath[i]
+    }
+    gMarker[slash] = 0
+    append16(gMarker.ptr, 280, @utf16("previous"))
+    copy16(gOldKernel.ptr, 280, gKernelPath.ptr)
+    append16(gOldKernel.ptr, 280, @utf16(".old"))
+    copy16(gOldInitrd.ptr, 280, gInitrdPath.ptr)
+    append16(gOldInitrd.ptr, 280, @utf16(".old"))
+
+    bool previous = fileExists(gMarker.ptr)
+    u64 tries = 0
+    if previous {
+        tries = bootTries()
+        if tries < 250 { setBootTries(tries + 1) } else { setBootTries(tries) }
+    }
+    bool f9 = false
+    for round in 0..4 {
+        if f9 { break }
+        u32 scan = 0
+        u32 ch = 0
+        while efi.readKey(&scan, &ch) {
+            if scan == CScanF9 { f9 = true }
+            if scan == CScanEsc { showDetails() }
+        }
+        if !f9 { efi.stall(100000) }
+    }
+    if f9 || tries >= 2 {
+        State s = State{ selected: CONTINUE, previous: previous, firmware: firmwareUiSupported(), countdown: -1 }
+        if !f9 && previous {
+            s.selected = CGoBack
+            s.countdown = 30
+        }
+        if f9 {
+            say(@utf16("[iBoot] Troubleshoot (F9)\r\n"))
+        } else {
+            say(@utf16("[iBoot] Troubleshoot: the new version did not start twice\r\n"))
+        }
+        i64 choice = runTroubleshoot(&s)
+        if choice == CGoBack {
+            if fileExists(gOldKernel.ptr) { copy16(gKernelPath.ptr, 260, gOldKernel.ptr) }
+            if fileExists(gOldInitrd.ptr) { copy16(gInitrdPath.ptr, 260, gOldInitrd.ptr) }
+            appendText(gConfig.ptr, 1024, " zandex.update=rollback")
+            setBootTries(0)
+            say(@utf16("[iBoot] Going back to the previous version\r\n"))
+        } else if choice == SAFE {
+            appendText(gConfig.ptr, 1024, " zandex.safe=1")
+            say(@utf16("[iBoot] Safe settings\r\n"))
+        } else if choice == LOG {
+            showDetails()
+        } else if choice == FIRMWARE {
+            restartToFirmware()
+        } else if choice == RESTART {
+            efi.reset()
+        }
+        if gOn && !gDetails { splash.draw(&gTarget, gPermille) }
+    }
+
+    say(@utf16("[iBoot] Loading INSTANTOS.EFI...\r\n"))
+
+    // The kernel: a PE32+ image, mapped at its preferred base when it is free
+    // (else anywhere) and relocated.
+    u64 kernelFile = 0
+    u64 fileSize = 0
+    u64 status = efi.openFile(gKernelPath.ptr, &kernelFile, &fileSize)
+    if isError(status) {
+        say(@utf16("[iBoot] Cannot open the kernel: "))
+        say(gKernelPath.ptr)
+        say(@utf16("\r\n"))
+        return status
+    }
+    u64 fileBuffer = 0
+    status = readFile(kernelFile, fileSize, &fileBuffer, 0, 40)
+    efi.fileClose(kernelFile)
+    if isError(status) {
+        say(@utf16("[iBoot] Failed to read kernel file\r\n"))
+        return status
+    }
+    if fileSize < 512 || !coff.isPe32plus(fileBuffer) || coff.entryPointRva(fileBuffer) == 0 {
+        say(@utf16("[iBoot] INSTANTOS.EFI is not a valid PE/COFF image\r\n"))
+        efi.freePool(fileBuffer)
+        return CLoadError
+    }
+    u64 imageSize = cast<u64>(coff.sizeOfImage(fileBuffer))
+    u64 pageCount = (imageSize + 0xFFF) / 0x1000
+    u64 loadBase = coff.imageBase(fileBuffer)
+    status = efi.allocPages(2, pageCount, &loadBase)
+    if isError(status) {
+        loadBase = 0
+        status = efi.allocPages(0, pageCount, &loadBase)
+    }
+    if isError(status) {
+        say(@utf16("[iBoot] AllocatePages for kernel failed\r\n"))
+        efi.freePool(fileBuffer)
+        return status
+    }
+    u64 entry = coff.mapImage(loadBase, fileBuffer)
+    bool relocated = coff.applyRelocations(loadBase, fileBuffer)
+    efi.freePool(fileBuffer)
+    if entry == 0 || !relocated {
+        say(@utf16("[iBoot] Relocation failed\r\n"))
+        efi.freePages(loadBase, pageCount)
+        return CLoadError
+    }
+
+    say(@utf16("[iBoot] Kernel loaded. Preparing initrd and memory map...\r\n"))
+
+    u64 initrdBase = 0
+    u64 initrdSize = 0
+    u64 initrdFile = 0
+    if !isError(efi.openFile(gInitrdPath.ptr, &initrdFile, &initrdSize)) {
+        u64 buffer = 0
+        if !isError(readFile(initrdFile, initrdSize, &buffer, 40, 170)) {
+            initrdBase = buffer
+            say(@utf16("[iBoot] INITRD loaded.\r\n"))
+            // The ISO's boot image holds it LZ4-packed: unpacked here. An
+            // installed system's is plain.
+            u64 unpacked = 0
+            bool packed = false
+            unsafe { packed = lz4.isPacked(cast<u8*>(buffer), initrdSize, &unpacked) }
+            if packed {
+                u64 plain = 0
+                bool ok = !isError(efi.allocPool(unpacked, &plain))
+                if ok {
+                    unsafe { ok = lz4.unpack(cast<u8*>(buffer), initrdSize, cast<u8*>(plain), unpacked) }
+                }
+                if ok {
+                    efi.freePool(buffer)
+                    initrdBase = plain
+                    initrdSize = unpacked
+                    say(@utf16("[iBoot] INITRD unpacked.\r\n"))
+                    progress(195)
+                } else {
+                    if plain != 0 { efi.freePool(plain) }
+                    efi.freePool(buffer)
+                    initrdBase = 0
+                    initrdSize = 0
+                    say(@utf16("[iBoot] The packed INITRD is damaged or too big for memory.\r\n"))
+                }
+            }
+        } else {
+            say(@utf16("[iBoot] Failed to read INITRD.\r\n"))
+        }
+        efi.fileClose(initrdFile)
+    }
+
+    progress(200)
+
+    // The memory map, BootInfo and the regions it lists.
+    u64 mapSize = 0
+    u64 mapKey = 0
+    u64 descSize = 0
+    u32 descVersion = 0
+    efi.memoryMap(&mapSize, 0, &mapKey, &descSize, &descVersion)
+    if descSize == 0 { return CLoadError }
+    u64 estimated = mapSize / descSize + 16
+    mapSize = mapSize + 16 * descSize
+
+    u64 efiMap = 0
+    status = efi.allocPool(mapSize, &efiMap)
+    if isError(status) { return status }
+    u64 bootInfoAddress = 0
+    status = efi.allocPool(BootInfo.insize, &bootInfoAddress)
+    if isError(status) {
+        efi.freePool(efiMap)
+        return status
+    }
+    u64 regionsAddress = 0
+    status = efi.allocPool(estimated * MemoryRegion.insize, &regionsAddress)
+    if isError(status) {
+        efi.freePool(bootInfoAddress)
+        efi.freePool(efiMap)
+        return status
+    }
+    u64 finalSize = mapSize
+    status = efi.memoryMap(&finalSize, efiMap, &mapKey, &descSize, &descVersion)
+    if isError(status) {
+        efi.freePool(regionsAddress)
+        efi.freePool(bootInfoAddress)
+        efi.freePool(efiMap)
+        return status
+    }
+
+    BootInfo* bi
+    MemoryRegion* regions
+    unsafe {
+        bi = cast<BootInfo*>(bootInfoAddress)
+        regions = cast<MemoryRegion*>(regionsAddress)
+        @memset(cast<u8*>(bootInfoAddress), 0, BootInfo.insize)
+    }
+    bi.imageBase = runtimeBase
+
+    u64 count = finalSize / descSize
+    u64 totalBytes = 0
+    u64 freeBytes = 0
+    u64 reservedBytes = 0
+    unsafe {
+        for i in cast<u64>(0)..count {
+            u64 d = efiMap + i * descSize
+            u32 kind = rd32(d)
+            u32 ours = CMemReserved
+            // conventional and boot services' memory is free; loader, runtime,
+            // ACPI, PAL and unusable memory reserved; MMIO is MMIO
+            if kind == 7 || kind == 3 || kind == 4 { ours = CMemFree }
+            if kind == 11 || kind == 12 { ours = CMemMMIO }
+            MemoryRegion* r = regions + i
+            r.base = rd64(d + 8)
+            r.pages = rd64(d + 24)
+            r.kind = ours
+            r.pad = 0
+            u64 bytes = r.pages * 4096
+            totalBytes = totalBytes + bytes
+            if ours == CMemFree { freeBytes = freeBytes + bytes }
+            if ours == CMemReserved || ours == CMemMMIO { reservedBytes = reservedBytes + bytes }
+        }
+    }
+
+    bi.memoryMap.regions = regions
+    bi.memoryMap.count = count
+    bi.memoryMap.capacity = count
+    bi.memoryMap.totalBytes = totalBytes
+    bi.memoryMap.freeBytes = freeBytes
+    bi.memoryMap.kernelBytes = 0
+    bi.memoryMap.reservedBytes = reservedBytes
+    bi.framebuffer = fb
+    bi.kernelBase = loadBase
+    bi.kernelSize = imageSize
+    bi.rsdp = 0
+    bi.initrdBase = initrdBase
+    bi.initrdSize = initrdSize
+    bi.configMagic = CBootConfigMagic
+    bi.efiMagic = CBootEFIMagic
+    bi.efiSystemTable = efi.systemTable()
+    bi.splashMagic = CBootSplashMagic
+    // Bits 0-7: off (0), the picture (1), the text (2); bit 8: the light look.
+    u32 state = 0
+    if gOn {
+        state = 1
+        if gDetails { state = 2 }
+    }
+    if gTarget.light { state = state | 0x100 }
+    bi.splashState = state
+    bi.splashPermille = cast<u32>(gPermille)
+    unsafe {
+        u8* cfg = cast<u8*>(bootInfoAddress + 160)   // BootInfo.config
+        cfg[0] = 0
+        appendConfig(cfg, 1024, gConfig.ptr, length(gConfig.ptr))
+        if gVideoReport[0] != 0 {
+            appendConfig(cfg, 1024, gVideoReport.ptr, length(gVideoReport.ptr))
+        }
+    }
+
+    // The ACPI tables: 2.0 wins over 1.0.
+    u64 table = efi.configTable()
+    for i in cast<u64>(0)..efi.configCount() {
+        u64 entryAddress = table + i * 24
+        if isGuid(entryAddress, 0x8868e871, 0x11d3e4f1, 0x800022bc, 0x81883cc7) {
+            bi.rsdp = rd64(entryAddress + 16)
+            break
+        }
+        if isGuid(entryAddress, 0xeb9d2d30, 0x11d32d88, 0x9000169a, 0x4dc13f27) {
+            bi.rsdp = rd64(entryAddress + 16)
+        }
+    }
+
+    for attempt in 0..3 {
+        finalSize = mapSize
+        status = efi.memoryMap(&finalSize, efiMap, &mapKey, &descSize, &descVersion)
+        if isError(status) { break }
+        status = efi.exitBootServices(mapKey)
+        if !isError(status) { break }
+    }
+    if isError(status) { return status }
+
+    // The kernel's entry: void (BootInfo*), the Microsoft x64 convention.
+    unsafe { fnCall<u64>(entry, bootInfoAddress) }
+    loop {}
+    return CLoadError
+}
+
+// The boot failed: the boot screen says so (09c: the mark dimmed, the reason
+// in a line, what to do), or the text does; Enter restarts, Esc shows the
+// details, 30 s without a key restart.
+fun showFailure() -> void {
+    if !gOn {
+        showDetails()   // (the messages, if any were held back)
+        gQuiet = false
+        efi.outString(@utf16("\r\nZandex couldn't start. Press Enter to restart.\r\n"))
+    } else if !gDetails {
+        // Always the dark look: the firmware's text under it is white on black.
+        Target t = gTarget
+        t.light = false
+        Look k = dark()
+        fill(&t, 0, 0, t.width, t.height, k.background)
+        Layout l = layout(t.width, t.height)
+        picture(&t, artMark(), l.markX, l.markY - t.height / 10, mix(k.background, k.mark, 128))
+        u64 cols = 80
+        u64 rows = 25
+        efi.textSize(&cols, &rows)
+        efi.enableCursor(false)
+        u64 row0 = rows * 52 / 100
+        for i in 0..3 {
+            u16* line = @utf16("Zandex couldn't start")
+            if i == 1 {
+                line = @utf16("A boot file is missing.")
+                if gLastLine[0] != 0 { line = gLastLine.ptr }
+            }
+            if i == 2 { line = @utf16("Enter restarts  -  Esc shows the details  -  restarting in 30 s") }
+            u64 len = length16(line)
+            u64 col = 0
+            if len < cols { col = (cols - len) / 2 }
+            efi.setCursor(col, row0 + cast<u64>(i) * 2)
+            efi.outString(line)
+        }
+        gQuiet = false
+    }
+    i64 tenths = 0
+    loop {
+        u32 scan = 0
+        u32 ch = 0
+        while efi.readKey(&scan, &ch) {
+            if ch == 13 { efi.reset() }
+            if scan == CScanEsc && gOn && !gDetails {
+                showDetails()
+                efi.outString(@utf16("\r\nZandex couldn't start. Press Enter to restart.\r\n"))
+            }
+        }
+        if tenths >= 300 && !gDetails { efi.reset() }
+        efi.stall(100000)
+        tenths++
+    }
+}
+
+fun main(u8* imageHandle, u8* systemTable) -> i64 {
+    efi.init(imageHandle, systemTable)
+    efi.noWatchdog()
+    efi.clearScreen()
+    say(@utf16("[iBoot] iBoot (Insty) starting...\r\n"))
+
+    u64 status = loadAndBoot()
+
+    say(@utf16("[iBoot] KernelLoader::LoadAndBoot failed!\r\n"))
+    u16[48] message
+    copy16(message.ptr, 48, @utf16("[iBoot] Error code: 0x"))
+    u64 at = length16(message.ptr)
+    u8[] hex = b"0123456789ABCDEF"
+    for i in 0..16 {
+        message[at + cast<u64>(i)] = cast<u16>(hex[cast<i64>((status >> cast<u64>(60 - i * 4)) & 0xF)])
+    }
+    message[at + 16] = 13
+    message[at + 17] = 10
+    message[at + 18] = 0
+    say(message.ptr)
+    showFailure()
+    return cast<i64>(status & 0x7FFFFFFFFFFFFFFF)
+}
