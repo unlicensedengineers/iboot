@@ -602,6 +602,43 @@ void KernelLoader::ShowFailure(EFI_SYSTEM_TABLE* st, EFI_STATUS status) {
     }
 }
 
+// The path of iboot.cfg in the directory this iboot was loaded from (the file
+// path nodes of its device path, "\EFI\X\iboot.efi" -> "EFI\X\iboot.cfg").
+static bool OwnConfigPath(EFI_LOADED_IMAGE_PROTOCOL* image, CHAR16* out, UINTN cap) {
+    const UINT8* p = (const UINT8*)image->FilePath;
+    if (p == nullptr) return false;
+    UINTN n = 0;
+    for (int node = 0; node < 64; ++node) {
+        const UINT8 type = p[0], subType = p[1];
+        const UINTN length = (UINTN)p[2] | ((UINTN)p[3] << 8);
+        if (type == 0x7f || length < 4) break;          // end of the path
+        if (type == 0x04 && subType == 0x04) {           // MEDIA_FILEPATH_DP
+            if (n > 0 && out[n - 1] != L'\\') {
+                if (n + 1 >= cap) return false;
+                out[n++] = L'\\';
+            }
+            for (UINTN i = 0; 4 + 2 * i + 1 < length; ++i) {
+                CHAR16 c = (CHAR16)(p[4 + 2 * i] | (p[4 + 2 * i + 1] << 8));   // nodes need not be aligned
+                if (c == 0) break;
+                if (c == L'/') c = L'\\';
+                if (n == 0 && c == L'\\') continue;
+                if (n + 1 >= cap) return false;
+                out[n++] = c;
+            }
+        }
+        p += length;
+    }
+    while (n > 0 && out[n - 1] != L'\\') --n;            // drop the file's own name
+    if (n == 0) return false;
+    const wchar_t* name = L"iboot.cfg";
+    for (UINTN i = 0; name[i] != 0; ++i) {
+        if (n + 1 >= cap) return false;
+        out[n++] = name[i];
+    }
+    out[n] = 0;
+    return true;
+}
+
 EFI_STATUS KernelLoader::OpenBootFile(EFI_HANDLE ImageHandle,
                                          EFI_SYSTEM_TABLE* st,
                                          const wchar_t* path,
@@ -725,12 +762,21 @@ EFI_STATUS KernelLoader::LoadAndBoot(EFI_HANDLE ImageHandle,
     {
         EFI_FILE_PROTOCOL* cfgFile = nullptr;
         UINT64 cfgSize = 0;
-        if (!EFI_ERROR(OpenBootFile(ImageHandle, st, L"EFI\\InstantOS\\iboot.cfg", &cfgFile, &cfgSize))) {
+        // iboot.cfg beside this iboot, so a second copy (a live boot such as
+        // \EFI\ZandexLive\, whose iboot.cfg says root=none and names its own
+        // kernel and INITRD) has settings of its own; else \EFI\InstantOS's.
+        static wchar_t ownCfg[260];
+        const bool haveOwn = OwnConfigPath(loadedImage, (CHAR16*)ownCfg, 260);
+        const bool ownRead = haveOwn && !EFI_ERROR(OpenBootFile(ImageHandle, st, ownCfg, &cfgFile, &cfgSize));
+        if (ownRead ||
+            !EFI_ERROR(OpenBootFile(ImageHandle, st, L"EFI\\InstantOS\\iboot.cfg", &cfgFile, &cfgSize))) {
             void* cfgBuf = nullptr;
             if (cfgSize > 0 && cfgSize < 64 * 1024 && !EFI_ERROR(ReadFile(st, cfgFile, cfgSize, &cfgBuf))) {
                 AppendConfig(bootConfig, sizeof(bootConfig), (const char*)cfgBuf, (UINTN)cfgSize);
                 bs->FreePool(cfgBuf);
-                Print(st, L"[iBoot] iboot.cfg read.\r\n");
+                // tools/install-live-esp.ps1 looks for this text to know an
+                // iboot reads the iboot.cfg beside itself.
+                Print(st, ownRead ? L"[iBoot] iboot.cfg beside iboot read.\r\n" : L"[iBoot] iboot.cfg read.\r\n");
             }
             cfgFile->Close(cfgFile);
         }
